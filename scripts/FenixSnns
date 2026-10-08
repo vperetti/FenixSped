@@ -136,6 +136,39 @@ if [ "$CodigoMuni" == "510340" ] && [ "$1" == "snns_nfeRecepcao" ];then
  fi
 fi
 
+#INC-12151: base da API "NFS-e padrao nacional" por municipio. CAMPO GRANDE/MS (500270) manteve emissor proprio
+#(DSF) com o mesmo contrato do SefinNacional (POST /nfse, POST /nfse/{chave}/eventos, GET /nfse/{chave}), em host
+#da prefeitura e com a consulta por DPS em /nfse/dps/{id}. O webservice ABRASF 2.03 foi desativado em 01/10/2026.
+#O ambiente vem da tag tpAmb do arquivo enviado (DPS, pedRegEvento ou consSitNFSe): 2 = homologacao.
+cApiSnns="https://sefin.nfse.gov.br/SefinNacional"
+cApiSnnsDps="$cApiSnns/dps"
+cNomeEmissor="Emissor Nacional"
+cAvisoCanc=""
+if [ "$CodigoMuni" == "500270" ];then
+ cApiSnns="https://nfseapi.campogrande.ms.gov.br/notafiscal-ws"
+ if [ -f "$2" ] && [ "$(tr -d '\n\r' < "$2" | grep -o '<tpAmb>[^<]*' | head -1 | cut -c8-)" == "2" ];then
+  cApiSnns="https://nfse2-cgr.dsfweb.com.br/notafiscal-ws"
+ fi
+ cApiSnnsDps="$cApiSnns/nfse/dps"
+ cNomeEmissor="emissor de Campo Grande"
+ cAvisoCanc=" (a API de Campo Grande nao informa cancelamento: conferir no portal da prefeitura)"
+fi
+
+#INC-12151: a API de Campo Grande responde diferente do SefinNacional: chaveAcesso vem com o prefixo "NFS" (53
+#posicoes), os erros vem como codigo/mensagem (o nacional usa Codigo/Descricao) e o sucesso traz "erros":[].
+#Deixa o JSON no formato do Emissor Nacional, que e o que o SAV le (Nsnns_retEnvNFe / Nsnns_retCancNFe).
+NormalizaRetornoSnns() {
+ if [ "$CodigoMuni" == "500270" ] && jq -e . "$1" > /dev/null 2>&1; then
+  cp "$1" "$1-bruto"
+  jq 'if (.chaveAcesso | type) == "string" then .chaveAcesso |= sub("^NFS"; "") else . end
+      | if (.erros | type) == "array" then
+           (if (.erros | length) == 0 then del(.erros)
+            else .erros |= map({Codigo: (.Codigo // .codigo // ""), Descricao: (.Descricao // .mensagem // "")}
+                               + (if .Complemento then {Complemento: .Complemento} else {} end)) end)
+        else . end' "$1-bruto" > "$1.norm" && mv "$1.norm" "$1"
+ fi
+}
+
 if [ "$cComando" == "issnet_snns_nfeRecepcao" ];then
 
 cCaminho_e_File_Copia=$2
@@ -224,16 +257,18 @@ echo "{}" | jq --arg xml "$CONTEUDO_B64" '.dpsXmlGZipB64 = $xml' > $cCaminho_e_F
 ##curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
 
 echo "curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
--X POST "https://sefin.nfse.gov.br/SefinNacional/nfse" \
+-X POST "$cApiSnns/nfse" \
 -H "Content-Type: application/json" \
 -H "Accept: application/json" \
 --data-binary \"@$cCaminho_e_File_Copia.json\"" >> /basepro/logs/FenixSnns.log
 
 curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
--X POST "https://sefin.nfse.gov.br/SefinNacional/nfse" \
+-X POST "$cApiSnns/nfse" \
 -H "Content-Type: application/json" \
 -H "Accept: application/json" \
 --data-binary "@$cCaminho_e_File_Copia.json" > $cCaminho_e_File_Retorno 2>> /basepro/logs/FenixSnns.log
+
+NormalizaRetornoSnns "$cCaminho_e_File_Retorno"
 
 # CHG-1130: E0014 = ja existe NFS-e gerada de uma DPS com esta serie/numero (resposta perdida, timeout, ou
 # numero consumido por outro emissor, ex.: Betha). Consulta /dps/{id} para achar a NFS-e, baixa o XML dela e
@@ -242,13 +277,13 @@ if grep -q '"E0014"' "$cCaminho_e_File_Retorno"; then
    cIdDPS=$(grep -o 'infDPS Id="[^"]*"' "$cCaminho_e_File_Copia" | head -1 | sed 's/.*Id="\([^"]*\)".*/\1/')
    cTomaDPS=$(tr -d '\n\r' < "$cCaminho_e_File_Copia" | sed 's/.*<toma>//; s/<\/toma>.*//' | grep -o '<CNPJ>[^<]*\|<CPF>[^<]*' | head -1 | cut -d'>' -f2)
    cVServDPS=$(grep -o '<vServ>[^<]*' "$cCaminho_e_File_Copia" | head -1 | cut -c8-)
-   echo "E0014 para $cIdDPS (toma $cTomaDPS vServ $cVServDPS) - consultando /SefinNacional/dps" >> /basepro/logs/FenixSnns.log
+   echo "E0014 para $cIdDPS (toma $cTomaDPS vServ $cVServDPS) - consultando $cApiSnnsDps" >> /basepro/logs/FenixSnns.log
    cChave=$(curl -s --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" -H "Accept: application/json" \
-            "https://sefin.nfse.gov.br/SefinNacional/dps/$cIdDPS" | jq -r '.chaveAcesso // empty')
+            "$cApiSnnsDps/$cIdDPS" | jq -r '.chaveAcesso // empty' | sed 's/^NFS//')
    if [ -n "$cChave" ]; then
       cXmlNFSe="$cCaminho_e_File_Retorno-nfse-$cChave.xml"
       curl -s --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" -H "Accept: application/json" \
-           "https://sefin.nfse.gov.br/SefinNacional/nfse/$cChave" | jq -r '.nfseXmlGZipB64 // empty' \
+           "$cApiSnns/nfse/$cChave" | jq -r '.nfseXmlGZipB64 // empty' \
            | base64 -d 2>/dev/null | gunzip 2>/dev/null > "$cXmlNFSe"
       cDhProc=$(grep -o '<dhProc>[^<]*' "$cXmlNFSe" | head -1 | cut -c9-)
       cNNFSe=$(grep -o '<nNFSe>[^<]*' "$cXmlNFSe" | head -1 | cut -c8-)
@@ -329,9 +364,11 @@ CONTEUDO_B64=$(gzip -c "$cCaminho_e_File_Copia" | base64 -w 0)
 echo "{}" | jq --arg xml "$CONTEUDO_B64" '.pedidoRegistroEventoXmlGZipB64 = $xml' > "$cCaminho_e_File_Copia.json"
 
 curl -s --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
-  -X POST "https://sefin.nfse.gov.br/SefinNacional/nfse/$cChave/eventos" \
+  -X POST "$cApiSnns/nfse/$cChave/eventos" \
   -H "Content-Type: application/json" -H "Accept: application/json" \
   --data-binary "@$cCaminho_e_File_Copia.json" > "$cCaminho_e_File_Retorno" 2>> /basepro/logs/FenixSnns.log
+
+NormalizaRetornoSnns "$cCaminho_e_File_Retorno"
 
 echo "  resposta: $(head -c 500 "$cCaminho_e_File_Retorno" | tr -d '\n')" >> /basepro/logs/FenixSnns.log
 cp "$cCaminho_e_File_Retorno" "$cCaminho_e_File_Retorno-$( date +%Y%m%d%H%M%S%N )"
@@ -344,7 +381,7 @@ cRet=$3
 cCert=$4
 cSenha=$5
 [ -f "$cCert.pem" ] || openssl pkcs12 -in "$cCert" -out "$cCert.pem" -nodes -passin pass:"$cSenha" 2>/dev/null
-API="https://sefin.nfse.gov.br/SefinNacional"
+API="$cApiSnns"
 CURL="curl -s --tlsv1.2 --insecure --cert $cCert.pem -H Accept:application/json"
 
 cChave=$(tr -d '\n\r' < "$cArqEnvio" | grep -o '<chNFSe>[^<]*' | head -1 | cut -c9-)
@@ -355,19 +392,19 @@ echo "SNNS Consulta chave='$cChave' idDPS='$cIdDPS' toma='$cTomaFenix'" >> /base
 
 # sem chave nacional (nota antiga ou resposta perdida): descobre a chave pelo id da DPS
 if [ ${#cChave} -ne 50 ] && [ -n "$cIdDPS" ]; then
-   cChave=$($CURL "$API/dps/$cIdDPS" | jq -r '.chaveAcesso // empty')
+   cChave=$($CURL "$cApiSnnsDps/$cIdDPS" | jq -r '.chaveAcesso // empty' | sed 's/^NFS//')
    lPorDPS=1
    echo "  /dps/$cIdDPS -> chave '$cChave'" >> /basepro/logs/FenixSnns.log
 fi
 if [ ${#cChave} -ne 50 ]; then
-   jq -n '{situacao:"naoencontrada",mensagem:"NFS-e nao encontrada no Emissor Nacional para esta DPS"}' > "$cRet"
+   jq -n --arg em "$cNomeEmissor" '{situacao:"naoencontrada",mensagem:("NFS-e nao encontrada no " + $em + " para esta DPS")}' > "$cRet"
    exit
 fi
 
 cJson=$($CURL "$API/nfse/$cChave")
 cXml=$(echo "$cJson" | jq -r '.nfseXmlGZipB64 // empty' | base64 -d 2>/dev/null | gunzip 2>/dev/null)
 if [ -z "$cXml" ]; then
-   cMsg=$(echo "$cJson" | jq -r 'if .erros then (.erros[0].Codigo + " - " + .erros[0].Descricao) else "sem resposta do Emissor Nacional" end' 2>/dev/null)
+   cMsg=$(echo "$cJson" | jq -r --arg em "$cNomeEmissor" 'if ((.erros // []) | length) > 0 then ((.erros[0].Codigo // .erros[0].codigo // "") + " - " + (.erros[0].Descricao // .erros[0].mensagem // "")) else ("sem resposta do " + $em) end' 2>/dev/null)
    jq -n --arg m "$cMsg" --arg c "$cChave" '{situacao:"erro",chaveAcesso:$c,mensagem:$m}' > "$cRet"
    echo "  erro: $cMsg" >> /basepro/logs/FenixSnns.log
    exit
@@ -402,11 +439,11 @@ if [ "$cTipoEvt" == "101101" ]; then
    { echo "$cB64" | base64 -d 2>/dev/null | gunzip 2>/dev/null || echo "$cB64" | base64 -d 2>/dev/null | base64 -d 2>/dev/null | gunzip 2>/dev/null; } > "$cRet-evento.xml"
    dhEvtXml=$(grep -o '<dhEvento>[^<]*' "$cRet-evento.xml" | head -1 | cut -c11-)
    [ -n "$dhEvtXml" ] && dhEvt="$dhEvtXml"
-   jq -n --arg c "$cChave" --arg n "$nNFSe" --arg d "$dhProc" --arg e "$idEvt" --arg de "$dhEvt" \
-      '{situacao:"cancelada",chaveAcesso:$c,nNFSe:$n,dhProc:$d,idEventoCanc:$e,dhCancel:$de,mensagem:("NFS-e " + $n + " CANCELADA no Emissor Nacional em " + $de)}' > "$cRet"
+   jq -n --arg c "$cChave" --arg n "$nNFSe" --arg d "$dhProc" --arg e "$idEvt" --arg de "$dhEvt" --arg em "$cNomeEmissor" \
+      '{situacao:"cancelada",chaveAcesso:$c,nNFSe:$n,dhProc:$d,idEventoCanc:$e,dhCancel:$de,mensagem:("NFS-e " + $n + " CANCELADA no " + $em + " em " + $de)}' > "$cRet"
 else
-   jq -n --arg c "$cChave" --arg n "$nNFSe" --arg d "$dhProc" \
-      '{situacao:"autorizada",chaveAcesso:$c,nNFSe:$n,dhProc:$d,mensagem:("NFS-e " + $n + " autorizada no Emissor Nacional em " + $d)}' > "$cRet"
+   jq -n --arg c "$cChave" --arg n "$nNFSe" --arg d "$dhProc" --arg em "$cNomeEmissor" --arg av "$cAvisoCanc" \
+      '{situacao:"autorizada",chaveAcesso:$c,nNFSe:$n,dhProc:$d,mensagem:("NFS-e " + $n + " autorizada no " + $em + " em " + $d + $av)}' > "$cRet"
 fi
 echo "  resultado: $(cat "$cRet" | tr -d '\n')" >> /basepro/logs/FenixSnns.log
 cp "$cRet" "$cRet-$( date +%Y%m%d%H%M%S%N )"
