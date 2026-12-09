@@ -140,13 +140,15 @@ Prepara_Pem_Certificado() {
 #if [ "$CodigoMuni" == "500370" ];then
 # cComando="betha_$1"
 #fi
-if [ "$1" != "snns_assinar" ];then
-
-#sendo SINOP direciona para Coplan
-if [ "$CodigoMuni" == "510790" ];then
- cComando="coplan_$1"
-fi
-fi
+#INC-14494: SINOP nao vai mais para a Coplan - a prefeitura desativou o webservice em 01/12/2026 (Decreto Municipal
+#289/2026, E999 "emitir exclusivamente no Emissor Nacional"). Envio, consulta e cancelamento seguem o SefinNacional.
+#if [ "$1" != "snns_assinar" ];then
+#
+##sendo SINOP direciona para Coplan
+#if [ "$CodigoMuni" == "510790" ];then
+# cComando="coplan_$1"
+#fi
+#fi
 
 #INC-11763: CUIABA - ate a competencia 10/2026 a NFS-e sai pelo webservice ISSNet "NFS-e Padrao Nacional"
 #(a prefeitura so habilita o Emissor Nacional em 01/11/2026; antes disso o SefinNacional devolve E0039).
