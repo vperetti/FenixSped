@@ -24,33 +24,56 @@ cCaminho_da_Web_Service=$6
 
  
 
-#//openssl pkcs12 -in meu-certificado.pfx -out certificado_completo.pem -nodes -passin pass:SUA_SENHA_AQUI
-# 3. Verifica se o .pem já existe para não sobrescrever
-if [ "$cComando" == "snns_nfeRecepcao" ];then
+# INC-14494: o curl usa o certificado em PEM (certificado + chave). O .pem e gerado AUTOMATICAMENTE a partir do
+# pfx recebido sempre que nao existir ou o pfx for mais novo (certificado renovado, mesmo com o mesmo nome).
+# Fica ao lado do pfx ("<pfx>.pem"); se o usuario que roda o Fenix nao puder gravar la (o sav nao grava em
+# /basepro/executaveis), fica em $HOME/.fenixsnns/. Se nada der certo, devolve o erro no retorno para a tela.
+cLogSnns=/basepro/logs/FenixSnns.log
+cPem=""
+cErroPem=""
+Pem_Conteudo_Ok() {
+ [ -r "$1" ] && [ -s "$1" ] && grep -q "PRIVATE KEY" "$1" && grep -q "BEGIN CERTIFICATE" "$1"
+}
+Pem_Valido() {
+ Pem_Conteudo_Ok "$1" && [ ! "$2" -nt "$1" ]
+}
+Prepara_Pem_Certificado() {
+ local cPfx="$1" cSenhaPfx="$2" cAlt cDest cTmp
+ cAlt="${HOME:-/tmp}/.fenixsnns/$(basename "$cPfx").pem"
+ for cDest in "$cPfx.pem" "$cAlt"; do
+  if Pem_Valido "$cDest" "$cPfx"; then cPem="$cDest"; return 0; fi
+ done
+ if [ ! -r "$cPfx" ]; then
+  cErroPem="Certificado '$cPfx' nao encontrado ou sem permissao de leitura para o usuario $(id -un)"
+  return 1
+ fi
+ cErroPem="Falha ao converter o certificado '$cPfx' (usuario $(id -un)):"
+ for cDest in "$cPfx.pem" "$cAlt"; do
+  mkdir -p "$(dirname "$cDest")" 2> /dev/null && chmod 700 "$(dirname "$cAlt")" 2> /dev/null
+  cTmp="$cDest.tmp$$"
+  ( umask 077
+    openssl pkcs12 -in "$cPfx" -out "$cTmp" -nodes -passin pass:"$cSenhaPfx" 2> "$cTmp.err" ||
+    openssl pkcs12 -legacy -in "$cPfx" -out "$cTmp" -nodes -passin pass:"$cSenhaPfx" 2>> "$cTmp.err" ) 2> /dev/null
+  if Pem_Conteudo_Ok "$cTmp" && mv -f "$cTmp" "$cDest" 2> /dev/null; then
+   chmod 600 "$cDest" 2> /dev/null
+   [ "$cPfx" -nt "$cDest" ] && touch -r "$cPfx" "$cDest" 2> /dev/null
+   rm -f "$cTmp.err"
+   cPem="$cDest"
+   cErroPem=""
+   echo "$(date "+%Y-%m-%d %H:%M:%S") INC-14494: certificado $cPfx convertido em $cDest (usuario $(id -un))" >> $cLogSnns
+   return 0
+  fi
+  if [ ! -w "$(dirname "$cDest")" ]; then
+   cErroPem="$cErroPem sem permissao de gravacao em $(dirname "$cDest");"
+  else
+   cErroPem="$cErroPem openssl em $cDest: $(head -c 200 "$cTmp.err" 2> /dev/null | tr '\n' ' ');"
+  fi
+  rm -f "$cTmp" "$cTmp.err"
+ done
+ return 1
+}
 
-if [ -f "$cCaminho_e_File_Certificado.pem" ]; then
-    echo "O arquivo '$cCaminho_e_File_Certificado.pem' já existe.."   >> /basepro/logs/FenixSnns.log
-else
-    echo "Iniciando conversão de PFX para PEM..."
 
-    # 4. Realiza a conversão
-    # -nodes: não criptografa a chave privada de saída
-    # -passin: passa a senha de entrada para o openssl
-    openssl pkcs12 -in "$cCaminho_e_File_Certificado" \
-                   -out "$cCaminho_e_File_Certificado.pem" \
-                   -nodes \
-                   -passin pass:"$cSenha_do_Certificado" 2>/dev/null
-
-    # 5. Validação do sucesso do comando anterior
-    if [ $? -eq 0 ]; then
-        echo "Sucesso: Certificado convertido em '$cCaminho_e_File_Certificado.pem'"
-        # Ajusta permissão para que apenas o dono possa ler (Segurança)
-        chmod 600 "$cCaminho_e_File_Certificado.pem"
-    else
-        echo "Erro: Falha na conversão. Verifique se a senha está correta."
-        exit 1
-    fi
-fi
 
 
 ###if [ -f "$cCaminho_e_File_Certificado-privkey.pem" ]; then
@@ -107,7 +130,6 @@ fi
 ####openssl pkcs12 -in certificado.pfx -clcerts -nokeys -out certificado.pem
 
 
-fi
 
 
 
@@ -169,6 +191,26 @@ NormalizaRetornoSnns() {
  fi
 }
 
+# INC-14494: todo comando que fala com o webservice por curl precisa do .pem do certificado ($4, senha em $5)
+case "$cComando" in
+ snns_nfeRecepcao|issnet_snns_nfeRecepcao|snns_nfeCancelamento|snns_nfeConsulta|snns_danfse|coplan_snns_*|betha_snns_*)
+  if ! Prepara_Pem_Certificado "$4" "$5"; then
+   echo "$(date "+%Y-%m-%d %H:%M:%S") $cComando abortado: $cErroPem" >> $cLogSnns
+   case "$cComando" in
+    snns_nfeConsulta)
+     jq -n --arg m "$cErroPem" '{situacao:"erro",mensagem:$m}' > "$3" ;;
+    issnet_snns_nfeRecepcao|coplan_snns_nfeRecepcao)
+     printf '%s\n%s\n' '<?xml version="1.0" encoding="UTF-8"?>' "<GerarNfseResposta><ListaMensagemRetorno><MensagemRetorno><Codigo>9998</Codigo><Mensagem>$cErroPem</Mensagem></MensagemRetorno></ListaMensagemRetorno></GerarNfseResposta>" > "$3" ;;
+    snns_danfse) ;;
+    *)
+     jq -n --arg m "$cErroPem" '{erros:[{Codigo:"FENIX",Descricao:$m}]}' > "$3" ;;
+   esac
+   exit 1
+  fi
+  ;;
+esac
+
+
 if [ "$cComando" == "issnet_snns_nfeRecepcao" ];then
 
 cCaminho_e_File_Copia=$2
@@ -200,7 +242,7 @@ fi
  printf '%s' '</GerarNfseEnvio></nfseDadosMsg></nfse:GerarNfse></soapenv:Body></soapenv:Envelope>'
 } > "$ARQUIVO_ENVELOPE"
 
-curl -s --tlsv1.2 --cert "$cCaminho_e_File_Certificado.pem" \
+curl -s --tlsv1.2 --cert "$cPem" \
   -X POST "$cUrlISSNet" \
   -H 'Content-Type: text/xml;charset=UTF-8' \
   -H "SOAPAction: \"$cNsISSNet/GerarNfse\"" \
@@ -256,13 +298,13 @@ echo "{}" | jq --arg xml "$CONTEUDO_B64" '.dpsXmlGZipB64 = $xml' > $cCaminho_e_F
 
 ##curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
 
-echo "curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
+echo "curl -v --tlsv1.2 --insecure --cert "$cPem" \
 -X POST "$cApiSnns/nfse" \
 -H "Content-Type: application/json" \
 -H "Accept: application/json" \
 --data-binary \"@$cCaminho_e_File_Copia.json\"" >> /basepro/logs/FenixSnns.log
 
-curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
+curl -v --tlsv1.2 --insecure --cert "$cPem" \
 -X POST "$cApiSnns/nfse" \
 -H "Content-Type: application/json" \
 -H "Accept: application/json" \
@@ -278,11 +320,11 @@ if grep -q '"E0014"' "$cCaminho_e_File_Retorno"; then
    cTomaDPS=$(tr -d '\n\r' < "$cCaminho_e_File_Copia" | sed 's/.*<toma>//; s/<\/toma>.*//' | grep -o '<CNPJ>[^<]*\|<CPF>[^<]*' | head -1 | cut -d'>' -f2)
    cVServDPS=$(grep -o '<vServ>[^<]*' "$cCaminho_e_File_Copia" | head -1 | cut -c8-)
    echo "E0014 para $cIdDPS (toma $cTomaDPS vServ $cVServDPS) - consultando $cApiSnnsDps" >> /basepro/logs/FenixSnns.log
-   cChave=$(curl -s --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" -H "Accept: application/json" \
+   cChave=$(curl -s --tlsv1.2 --insecure --cert "$cPem" -H "Accept: application/json" \
             "$cApiSnnsDps/$cIdDPS" | jq -r '.chaveAcesso // empty' | sed 's/^NFS//')
    if [ -n "$cChave" ]; then
       cXmlNFSe="$cCaminho_e_File_Retorno-nfse-$cChave.xml"
-      curl -s --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" -H "Accept: application/json" \
+      curl -s --tlsv1.2 --insecure --cert "$cPem" -H "Accept: application/json" \
            "$cApiSnns/nfse/$cChave" | jq -r '.nfseXmlGZipB64 // empty' \
            | base64 -d 2>/dev/null | gunzip 2>/dev/null > "$cXmlNFSe"
       cDhProc=$(grep -o '<dhProc>[^<]*' "$cXmlNFSe" | head -1 | cut -c9-)
@@ -326,7 +368,7 @@ CodigoMuni=$7
 ##https://adn.producaorestrita.nfse.gov.br/danfse/{chaveAcesso}
 
 
-curl -v --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
+curl -v --tlsv1.2 --insecure --cert "$cPem" \
 -X GET "https://adn.nfse.gov.br/danfse/$cCaminho_e_File_Copia" \
 -H "Accept: application/pdf" \
 --output $cCaminho_e_File_Retorno
@@ -351,7 +393,7 @@ cCaminho_e_File_Copia=$2
 cCaminho_e_File_Retorno=$3
 cCaminho_e_File_Certificado=$4
 cSenha_do_Certificado=$5
-[ -f "$cCaminho_e_File_Certificado.pem" ] || openssl pkcs12 -in "$cCaminho_e_File_Certificado" -out "$cCaminho_e_File_Certificado.pem" -nodes -passin pass:"$cSenha_do_Certificado" 2>/dev/null
+# INC-14494: o .pem ja foi preparado no inicio do script (Prepara_Pem_Certificado)
 
 cChave=$(tr -d '\n\r' < "$cCaminho_e_File_Copia" | grep -o '<chNFSe>[^<]*' | head -1 | cut -c9-)
 echo "SNNS Cancelamento (evento e101101) chave '$cChave' arquivo $cCaminho_e_File_Copia" >> /basepro/logs/FenixSnns.log
@@ -363,7 +405,7 @@ fi
 CONTEUDO_B64=$(gzip -c "$cCaminho_e_File_Copia" | base64 -w 0)
 echo "{}" | jq --arg xml "$CONTEUDO_B64" '.pedidoRegistroEventoXmlGZipB64 = $xml' > "$cCaminho_e_File_Copia.json"
 
-curl -s --tlsv1.2 --insecure --cert "$cCaminho_e_File_Certificado.pem" \
+curl -s --tlsv1.2 --insecure --cert "$cPem" \
   -X POST "$cApiSnns/nfse/$cChave/eventos" \
   -H "Content-Type: application/json" -H "Accept: application/json" \
   --data-binary "@$cCaminho_e_File_Copia.json" > "$cCaminho_e_File_Retorno" 2>> /basepro/logs/FenixSnns.log
@@ -380,9 +422,9 @@ cArqEnvio=$2
 cRet=$3
 cCert=$4
 cSenha=$5
-[ -f "$cCert.pem" ] || openssl pkcs12 -in "$cCert" -out "$cCert.pem" -nodes -passin pass:"$cSenha" 2>/dev/null
+# INC-14494: o .pem ja foi preparado no inicio do script (Prepara_Pem_Certificado)
 API="$cApiSnns"
-CURL="curl -s --tlsv1.2 --insecure --cert $cCert.pem -H Accept:application/json"
+CURL="curl -s --tlsv1.2 --insecure --cert $cPem -H Accept:application/json"
 
 cChave=$(tr -d '\n\r' < "$cArqEnvio" | grep -o '<chNFSe>[^<]*' | head -1 | cut -c9-)
 cIdDPS=$(tr -d '\n\r' < "$cArqEnvio" | grep -o '<idDPS>[^<]*'  | head -1 | cut -c8-)
@@ -500,7 +542,7 @@ EOF
 
 echo "curl"
 
-curl --request POST  --cert "$cCaminho_e_File_Certificado.pem" \
+curl --request POST  --cert "$cPem" \
   --url https://nota-eletronica.betha.cloud/dps/ws \
   --header 'Content-Type: text/xml;charset=UTF-8' \
   --header 'SOAPAction: ""' \
@@ -533,7 +575,7 @@ cat <<EOF > $ARQUIVO_ENVELOPE
 </soapenv:Envelope>
 EOF
 
-curl --request POST --cert "$cCaminho_e_File_Certificado.pem" \
+curl --request POST --cert "$cPem" \
   --url https://nota-eletronica.betha.cloud/dps/ws \
   --header 'Content-Type: text/xml;charset=UTF-8' \
   --header 'SOAPAction: ""' \
@@ -566,7 +608,7 @@ cat <<EOF > $ARQUIVO_ENVELOPE
 </soapenv:Envelope>
 EOF
 
-curl --request POST --cert "$cCaminho_e_File_Certificado.pem" \
+curl --request POST --cert "$cPem" \
   --url https://nota-eletronica.betha.cloud/dps/ws \
   --header 'Content-Type: text/xml;charset=UTF-8' \
   --header 'SOAPAction: ""' \
@@ -599,7 +641,7 @@ cat <<EOF > $ARQUIVO_ENVELOPE
 </soapenv:Envelope>
 EOF
 
-curl --request POST --cert "$cCaminho_e_File_Certificado.pem" \
+curl --request POST --cert "$cPem" \
   --url https://nota-eletronica.betha.cloud/dps/ws \
   --header 'Content-Type: text/xml;charset=UTF-8' \
   --header 'SOAPAction: ""' \
@@ -680,14 +722,14 @@ echo "curl --insecure  --request POST \
   --url https://gp.srv.br/tributario/sinop/anfse_ws \
   --header 'Content-Type: text/xml;charset=UTF-8' \
   --header 'SOAPAction: \"\"' \
-  --cert \"$cCaminho_e_File_Certificado.pem\"  \
+  --cert \"$cPem\"  \
   --data @$ARQUIVO_ENVELOPE " >> /basepro/logs/FenixSnns.log
 
 curl --request POST \
   --url https://gp.srv.br/tributario/sinop/anfse_ws \
   --header 'Content-Type: text/xml;charset=UTF-8' \
   --header 'SOAPAction: ""' \
-  --cert "$cCaminho_e_File_Certificado.pem"  \
+  --cert "$cPem"  \
   --data @$ARQUIVO_ENVELOPE \
   --verbose  | xmllint --xpath "//*[local-name()='outputXML']/text()" - 2>> /dev/null | sed 's/<!\[CDATA\[//g; s/\]\]>//g' \
  > $cCaminho_e_File_Retorno 2>> /basepro/logs/FenixSnns.log
