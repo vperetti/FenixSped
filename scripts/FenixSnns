@@ -168,7 +168,35 @@ cApiSnns="https://sefin.nfse.gov.br/SefinNacional"
 cApiSnnsDps="$cApiSnns/dps"
 cNomeEmissor="Emissor Nacional"
 cAvisoCanc=""
-if [ "$CodigoMuni" == "500270" ];then
+cDsfCG=""
+#CETRAL 15/12/2026: em CAMPO GRANDE/MS o optante do Simples Nacional emite pelo Emissor Nacional (SefinNacional)
+#desde 01/11/2026; so os demais usam a API propria da prefeitura. Decide pelo arquivo enviado ($2):
+# - DPS (emissao): tag opSimpNac 2 ou 3 = Simples = Emissor Nacional;
+# - pedRegEvento/consSitNFSe com chave de 50: 8a posicao (ambiente gerador) 2 = Sefin Nacional, 1 = prefeitura;
+# - consulta so por idDPS: serie da DPS abaixo de 10001 = nacional (a prefeitura exige 10001-49999, rejeicao L0022).
+Snns_CampoGrande_Nacional() {
+ local cTxt cOp cCh cId
+ [ -f "$1" ] || return 1
+ cTxt=$(tr -d '\n\r' < "$1")
+ cOp=$(echo "$cTxt" | grep -o '<opSimpNac>[^<]*' | head -1 | cut -c12-)
+ if [ -n "$cOp" ];then
+  [ "$cOp" == "2" ] || [ "$cOp" == "3" ]
+  return
+ fi
+ cCh=$(echo "$cTxt" | grep -o '<chNFSe>[^<]*' | head -1 | cut -c9- | sed 's/^NFS//')
+ if [ ${#cCh} -eq 50 ];then
+  [ "${cCh:7:1}" == "2" ]
+  return
+ fi
+ cId=$(echo "$cTxt" | grep -o '<idDPS>[^<]*' | head -1 | cut -c8-)
+ if [ ${#cId} -eq 45 ];then
+  [ $((10#${cId:25:5})) -lt 10001 ]
+  return
+ fi
+ return 1
+}
+if [ "$CodigoMuni" == "500270" ] && ! Snns_CampoGrande_Nacional "$2";then
+ cDsfCG="S"
  cApiSnns="https://nfseapi.campogrande.ms.gov.br/notafiscal-ws"
  if [ -f "$2" ] && [ "$(tr -d '\n\r' < "$2" | grep -o '<tpAmb>[^<]*' | head -1 | cut -c8-)" == "2" ];then
   cApiSnns="https://nfse2-cgr.dsfweb.com.br/notafiscal-ws"
@@ -182,7 +210,7 @@ fi
 #posicoes), os erros vem como codigo/mensagem (o nacional usa Codigo/Descricao) e o sucesso traz "erros":[].
 #Deixa o JSON no formato do Emissor Nacional, que e o que o SAV le (Nsnns_retEnvNFe / Nsnns_retCancNFe).
 NormalizaRetornoSnns() {
- if [ "$CodigoMuni" == "500270" ] && jq -e . "$1" > /dev/null 2>&1; then
+ if [ "$cDsfCG" == "S" ] && jq -e . "$1" > /dev/null 2>&1; then
   cp "$1" "$1-bruto"
   jq 'if (.chaveAcesso | type) == "string" then .chaveAcesso |= sub("^NFS"; "") else . end
       | if (.erros | type) == "array" then
